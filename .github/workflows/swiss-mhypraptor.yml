@@ -64,7 +64,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: swiss-mhypraptor-${{ github.ref }}
+  group: swiss-mhypraptor-${{ github.ref }}-${{ inputs.geometry || 'production' }}-${{ inputs.footpath_policy || 'prune' }}
   cancel-in-progress: true
 
 jobs:

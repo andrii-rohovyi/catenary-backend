@@ -462,6 +462,8 @@ def query(mode, name, request, iteration, partition_enabled=True):
     env.pop("EDELWEISS_MHYPRAPTOR_INDEX", None)
     if mode == "mhypraptor" and partition_enabled:
         env["EDELWEISS_MHYPRAPTOR_INDEX"] = str(WORK / mode / "switzerland.mhypraptor.json")
+    if mode != "main" and os.environ.get("EXP_DISABLE_LOWER_BOUNDS") == "1":
+        env["EDELWEISS_DISABLE_LOWER_BOUNDS"] = "1"
     cmd = [binaries(mode) / "edelweiss", "--regions-config", rc, "--catenary-config", cfg,
            "--query", request, "--query-timings", timing_path, "--database-url", database(mode)]
     start = time.perf_counter_ns()
@@ -553,6 +555,7 @@ def report(rows, builds, parity_errors):
     dump(OUT / "samples.json", rows)
     dump(OUT / "builds-and-sizes.json", builds)
     lines = ["## Swiss flat HypRAPTOR benchmark", "",
+             f"Destination lower bounds in the experimental binary: {'OFF (classic target pruning)' if os.environ.get('EXP_DISABLE_LOWER_BOUNDS') == '1' else 'on'}. The pinned main baseline always uses them.", "",
              "All latencies in ms. One excluded warm-up per route/variant; each sample starts a fresh CLI process.",
              "RAPTOR is the engine phase, not OSR or process startup. P95 is nearest-rank (small samples).",
              "GTFS source: https://opentransportdata.swiss (via Catenary Atlas).", "",

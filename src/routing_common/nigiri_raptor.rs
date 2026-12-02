@@ -148,7 +148,12 @@ impl NigiriRaptor {
         let start = Instant::now();
         let owned = topology.is_none().then(|| LowerBoundTopology::build(tt));
         let topology = topology.or(owned.as_ref()).unwrap();
-        let lb = point_lower_bounds(tt, q, reverse, topology, &mut stats);
+        let mut lb = point_lower_bounds(tt, q, reverse, topology, &mut stats);
+        // Experiment: classic RAPTOR target pruning only (no destination
+        // lower bounds), to isolate what the partition filter adds on top.
+        if lower_bounds_disabled() {
+            lb.fill(0);
+        }
         stats.profile_lower_bounds_ms = start.elapsed().as_secs_f64() * 1000.0;
         let n = target + 1; // Nigiri's special intermodal destination.
         let offsets = |endpoints: &[WalkingEndpoint]| {
@@ -1057,6 +1062,14 @@ impl RouteBuffer {
         to.active_transport_days += from.active_transport_days;
         to.transport_bound_prunes += from.transport_bound_prunes;
     }
+}
+
+/// `EDELWEISS_DISABLE_LOWER_BOUNDS=1`: experiment switch, read once.
+fn lower_bounds_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| {
+        std::env::var("EDELWEISS_DISABLE_LOWER_BOUNDS").is_ok_and(|v| v == "1")
+    })
 }
 
 #[cfg(test)]

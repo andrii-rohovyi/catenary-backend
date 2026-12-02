@@ -1,8 +1,6 @@
 name: Switzerland HypRAPTOR with Mt-KaHyPar
 
 on:
-  push:
-    branches: [exp/hypraptor-hypotheses]
   workflow_dispatch:
     inputs:
       rounds:
@@ -74,11 +72,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # exact: the current per-trip witness grouping. route-union: one
-        # group per route (superset of the witnesses; tests fragmentation).
-        grouping: [exact, route-union]
+        # on: production engine. off: destination lower bounds zeroed in the
+        # experimental binary (classic target pruning), for both the HypRAPTOR
+        # and the same-binary unpartitioned control.
+        lower_bounds: [on, off]
     env:
-      MHYPRAPTOR_GROUPING: ${{ matrix.grouping }}
+      MHYPRAPTOR_GROUPING: exact
+      EXP_DISABLE_LOWER_BOUNDS: ${{ matrix.lower_bounds == 'off' && '1' || '0' }}
       MHYPRAPTOR_DAY_DIAGNOSTICS: '1'
       BENCH_RANDOM_QUERIES: '60'
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
@@ -204,7 +204,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: swiss-mhypraptor-${{ matrix.grouping }}
+          name: swiss-mhypraptor-lb-${{ matrix.lower_bounds }}
           path: benchmark-results/
           if-no-files-found: warn
           retention-days: 14

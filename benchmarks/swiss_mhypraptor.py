@@ -424,7 +424,9 @@ def random_queries(day):
     rng = random.Random(20261202)
     midnight = datetime(day.year, day.month, day.day, tzinfo=ZoneInfo("Europe/Zurich"))
     made = 0
-    while made < count:
+    # Candidates; the main loop stops after `count` usable ones. Feed stops
+    # outside the compiled Swiss region are skipped there (SkipQuery).
+    while made < count * 5:
         a, b = rng.sample(stops, 2)
         km = haversine_km(a, b)
         minute = rng.randrange(6 * 60, 20 * 60)
@@ -438,6 +440,9 @@ def random_queries(day):
         dump(path, request)
         made += 1
         yield name, path
+
+class SkipQuery(Exception):
+    """A random endpoint lies outside the compiled regions."""
 
 def haversine_km(a, b):
     lat1, lon1, lat2, lon2 = map(math.radians, (*a, *b))
@@ -464,6 +469,8 @@ def query(mode, name, request, iteration, partition_enabled=True):
         p = subprocess.run([str(x) for x in cmd], env=env, stdout=stdout, stderr=stderr, timeout=300)
     wall = (time.perf_counter_ns() - start) / 1e6
     log = prefix.with_suffix(".log").read_text()
+    if p.returncode != 0 and name.startswith("random-") and "is outside all" in log:
+        raise SkipQuery(log.strip().splitlines()[-1])
     if p.returncode != 0:
         # Do not hide the native error inside a downloadable artifact.
         print(f"Query {prefix.name} exited {p.returncode}:\n{log[-12000:]}", file=sys.stderr, flush=True)
@@ -507,6 +514,32 @@ def query(mode, name, request, iteration, partition_enabled=True):
     signature = sorted({(i["startTime"], i["endTime"], i["transfers"]) for i in itineraries})
     return signature, {"route": name, "group": group_of(name), "variant": label, "round": iteration,
                        "journey_count": len(itineraries), "cli_wall_ms": wall, **timing}
+
+def run_query_rounds(name, request, rounds, rows, ablation, parity_errors):
+    baseline = None
+    # Rotate execution order each repetition to reduce systematic
+    # cache/thermal advantage. Round zero is excluded from timing.
+    for iteration in range(rounds + 1):
+        order = VARIANTS[iteration % len(VARIANTS):] + VARIANTS[:iteration % len(VARIANTS)]
+        for mode in order:
+            signature, sample = query(mode, name, request, iteration)
+            if baseline is None:
+                baseline = signature
+            if signature != baseline:
+                parity_errors.append({"route": name, "variant": mode, "round": iteration,
+                                      "expected": baseline, "actual": signature})
+            if iteration:
+                rows.append(sample)
+            dump(OUT / "samples.json", rows)
+        # Same executable, same timetable, no HypRAPTOR sidecar.
+        # Keep these samples separate from the pinned main comparison.
+        sig, sample = query("mhypraptor", name, request, iteration, partition_enabled=False)
+        if sig != baseline:
+            parity_errors.append({"route": name, "variant": sample["variant"], "round": iteration,
+                                  "expected": baseline, "actual": sig})
+        if iteration:
+            ablation.append(sample)
+        dump(OUT / "same-engine-unpartitioned.json", ablation)
 
 def percentile(xs, p):
     return sorted(xs)[max(0, math.ceil(len(xs) * p) - 1)]
@@ -984,33 +1017,27 @@ def main():
         rows = []
         ablation = []
         parity_errors = []
+        random_target = int(os.environ.get("BENCH_RANDOM_QUERIES", "0"))
+        random_done = random_skipped = 0
         for name, request in queries(day):
-            baseline = None
-            # Rotate execution order each repetition to reduce systematic
-            # cache/thermal advantage. Round zero is excluded from timing.
-            for iteration in range(rounds + 1):
-                order = VARIANTS[iteration % len(VARIANTS):] + VARIANTS[:iteration % len(VARIANTS)]
-                for mode in order:
-                    signature, sample = query(mode, name, request, iteration)
-                    if baseline is None:
-                        baseline = signature
-                    if signature != baseline:
-                        parity_errors.append({"route": name, "variant": mode, "round": iteration,
-                                              "expected": baseline, "actual": signature})
-                    if iteration:
-                        rows.append(sample)
-                    dump(OUT / "samples.json", rows)
-                # Same executable, same timetable, no HypRAPTOR sidecar.
-                # Keep these samples separate from the pinned main comparison.
-                sig, sample = query("mhypraptor", name, request, iteration, partition_enabled=False)
-                if sig != baseline:
-                    parity_errors.append({"route": name, "variant": sample["variant"], "round": iteration,
-                                          "expected": baseline, "actual": sig})
-                if iteration:
-                    ablation.append(sample)
-                dump(OUT / "same-engine-unpartitioned.json", ablation)
+            if name.startswith("random-") and random_done >= random_target:
+                break
+            try:
+                run_query_rounds(name, request, rounds, rows, ablation, parity_errors)
+            except SkipQuery as reason:
+                random_skipped += 1
+                print(f"Skipping {name}: {reason}", flush=True)
+                rows[:] = [r for r in rows if r["route"] != name]
+                ablation[:] = [r for r in ablation if r["route"] != name]
+                parity_errors[:] = [e for e in parity_errors if e["route"] != name]
+                continue
+            random_done += name.startswith("random-")
+        print(f"Random queries: {random_done} measured, {random_skipped} skipped (outside regions)", flush=True)
         report(rows, builds, parity_errors)
         summary_path = OUT / "summary.md"
+        if summary_path.exists():
+            with summary_path.open("a") as summary:
+                summary.write(f"\nRandom queries: {random_done} measured, {random_skipped} skipped (outside compiled regions).\n")
         if summary_path.exists():
             with summary_path.open("a") as summary:
                 summary.write("\nFill-in certification: " + json.dumps(fill_stats["levels"]) + "\n")

@@ -2,7 +2,7 @@ name: Switzerland HypRAPTOR with Mt-KaHyPar
 
 on:
   push:
-    branches: [experiment/swiss-mhypraptor]
+    branches: [exp/hypraptor-hypotheses]
   workflow_dispatch:
     inputs:
       rounds:
@@ -71,7 +71,16 @@ jobs:
   benchmark:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        # exact: the current per-trip witness grouping. route-union: one
+        # group per route (superset of the witnesses; tests fragmentation).
+        grouping: [exact, route-union]
     env:
+      MHYPRAPTOR_GROUPING: ${{ matrix.grouping }}
+      MHYPRAPTOR_DAY_DIAGNOSTICS: '1'
+      BENCH_RANDOM_QUERIES: '60'
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres
       CC: gcc-14
@@ -123,7 +132,8 @@ jobs:
           set -euo pipefail
           git init .
           git remote add origin https://github.com/catenarytransit/catenary-backend.git
-          git fetch --no-tags --depth 1 origin "$GITHUB_SHA"
+          git remote add fork "https://github.com/${{ github.repository }}.git"
+          git fetch --no-tags --depth 1 fork "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/checkout@v4
@@ -194,7 +204,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: swiss-mhypraptor
+          name: swiss-mhypraptor-${{ matrix.grouping }}
           path: benchmark-results/
           if-no-files-found: warn
           retention-days: 14

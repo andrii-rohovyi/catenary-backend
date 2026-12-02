@@ -57,7 +57,25 @@ struct TripGroup {
 }
 type Witnesses = BTreeMap<usize, BTreeMap<u32, BTreeSet<u32>>>;
 
+// Experiment: `MHYPRAPTOR_GROUPING=route-union` stores one group per route
+// whose positions are the union over all witnessed trips. It is a superset
+// of the exact witnesses (always safe) that avoids splitting a route into
+// many small groups with distinct position sets.
+fn route_union_grouping()->bool {
+    std::env::var("MHYPRAPTOR_GROUPING").is_ok_and(|v|v=="route-union")
+}
+
 fn group_witnesses(route:usize, trips:BTreeMap<u32,BTreeSet<u32>>)->RouteEvents {
+    group_witnesses_with(route,trips,route_union_grouping())
+}
+
+fn group_witnesses_with(route:usize, trips:BTreeMap<u32,BTreeSet<u32>>, union:bool)->RouteEvents {
+    if union {
+        let positions:Vec<u32>=trips.values().flatten().copied()
+            .collect::<BTreeSet<_>>().into_iter().collect();
+        let transports=trips.into_keys().collect();
+        return RouteEvents{route:route as u32, groups:vec![TripGroup{positions,transports}]};
+    }
     let mut groups=BTreeMap::<Vec<u32>,Vec<u32>>::new();
     for (t,positions) in trips { groups.entry(positions.into_iter().collect()).or_default().push(t); }
     RouteEvents{route:route as u32, groups:groups.into_iter().map(|(positions,transports)|TripGroup{positions,transports}).collect()}
@@ -440,7 +458,7 @@ fn cutstops(tt: &ZeroCopyTimetable<'_>, cells: &[u8]) -> CutStops {
 }
 
 #[derive(Clone,Copy,Default)]
-struct Ride { route:u32, transport:u32, board:u32, alight:u32 }
+struct Ride { route:u32, transport:u32, board:u32, alight:u32, day:u32 }
 #[derive(Clone,Copy,Default)]
 struct PathWitness { rides:[Ride;BOARDINGS], len:usize }
 impl PathWitness {
@@ -454,6 +472,28 @@ struct Label { time:i64, path:PathWitness }
 impl Default for Label {
     fn default()->Self { Self { time:NEVER, path:PathWitness::default() } }
 }
+// Experiment (`MHYPRAPTOR_DAY_DIAGNOSTICS`, on by default): for every witnessed
+// (route, transport, position), the set of real UTC service days on which it
+// is needed. A witness found from an anchor on representative day `a` holds,
+// shifted by whole days, on every day with the same calendar signature.
+type DayEvents=HashMap<(u32,u32,u32),u64>;
+static DAY_EVENTS:std::sync::LazyLock<Mutex<DayEvents>>=std::sync::LazyLock::new(||Mutex::new(HashMap::new()));
+fn day_diagnostics_enabled()->bool {
+    std::env::var("MHYPRAPTOR_DAY_DIAGNOSTICS").map_or(true,|v|v!="0")
+}
+fn record_days(path:&PathWitness, shifts:&[i64], out:&mut DayEvents) {
+    for p in &path.rides[..path.len] {
+        let mut mask=0u64;
+        for &delta in shifts {
+            let day=i64::from(p.day)+delta;
+            if (0..64).contains(&day) { mask|=1u64<<day; }
+        }
+        for pos in [p.board,p.alight] {
+            *out.entry((p.route,p.transport,pos)).or_default()|=mask;
+        }
+    }
+}
+
 fn retain_path(path:&PathWitness, retained:&mut [bool], count:&mut usize, witnesses:&mut Witnesses) {
     for p in &path.rides[..path.len] {
         let route=p.route as usize;
@@ -996,8 +1036,14 @@ fn profile_source(
     source: usize, days: &[usize], horizon: i64, deadline: Instant,
     cache:Option<&ExternalArrivalIndex>,incident:bool,workspace:&mut ProfileWorkspace,
     retained: &mut [bool], retained_count: &mut usize, anchor_count: &mut u64, witnesses:&mut Witnesses,
+    day_events:Option<&mut DayEvents>,
 ) -> bool {
     workspace.reset();
+    let mut day_events=day_events;
+    let base_day=i64::from(tt.header().first_utc_day);
+    // shifts[a]: d-a for every day d in the calendar class of anchor day a.
+    let shifts:Vec<Vec<i64>>=(0..days.len()).map(|a|days.iter().enumerate()
+        .filter(|&(_,&r)|r==days[a]).map(|(d,_)|d as i64-a as i64).collect()).collect();
     if Instant::now() >= deadline {return false;}
     // Paper §4.2: the evaluated incident-cell variant initializes regular
     // rRAPTOR at the source's internal departure events. Arrival-based
@@ -1027,6 +1073,8 @@ fn profile_source(
     for &anchor in &times {
         if Instant::now() >= deadline { return false; }
         *anchor_count += 1;
+        let anchor_shifts:&[i64]=usize::try_from(anchor.div_euclid(DAY)-base_day).ok()
+            .and_then(|a|shifts.get(a)).map_or(&[],|v|v.as_slice());
         let anchor_horizon=horizon.min(anchor.saturating_add(MAX_PROFILE_DURATION));
         let src = net.local[source];
         ready[0][src] = Label { time: anchor, path: PathWitness::default() };
@@ -1107,6 +1155,7 @@ fn profile_source(
                                     transport:selected.transport.0,
                                     board:pos as u32,
                                     alight:alight as u32,
+                                    day:selected.start_day as u32,
                                 }),
                             };
                             stats.labels_improved+=1;
@@ -1146,7 +1195,7 @@ fn profile_source(
                                     let Some(time)=transport_event_second(tt,route,selected.transport,pos,true,midnight) else{return false;};
                                     if time<=bound && (0..=k).all(|j|time<arrival[j][loc]) && time<improved[loc].time {
                                         if improved[loc].time==NEVER{touched.push(loc);}
-                                        improved[loc]=Label{time,path:(*previous).append(Ride{route:r as u32,transport:selected.transport.0,board:*board,alight:pos as u32})};
+                                        improved[loc]=Label{time,path:(*previous).append(Ride{route:r as u32,transport:selected.transport.0,board:*board,alight:pos as u32,day:selected.start_day as u32})};
                                         stats.labels_improved+=1;
                                     }
                                 }
@@ -1178,6 +1227,9 @@ fn profile_source(
                 let path = &label.path;
                 if net.boundary[loc] {
                     retain_path(path,retained,retained_count,witnesses);
+                    if let Some(out)=day_events.as_deref_mut() {
+                        record_days(path,anchor_shifts,out);
+                    }
                 }
                 // No transfer expansion after the last allowed ride.
                 if left==0{continue;}
@@ -1265,8 +1317,14 @@ fn compute_fill(
                 let mut found=0;
                 let mut anchors=0;
                 let mut events=Witnesses::new();
+                let mut day_events=day_diagnostics_enabled().then(DayEvents::new);
                 let done=profile_source(tt,transports,&net,source,&days,horizon,
-                    deadline,arrival_cache.as_ref(),incident,workspace,&mut mask,&mut found,&mut anchors,&mut events);
+                    deadline,arrival_cache.as_ref(),incident,workspace,&mut mask,&mut found,&mut anchors,&mut events,
+                    day_events.as_mut());
+                if done && let Some(local)=day_events {
+                    let mut global=DAY_EVENTS.lock().expect("day diagnostics poisoned");
+                    for (key,mask) in local { *global.entry(key).or_default()|=mask; }
+                }
                 let mut acc=accumulator.lock().expect("HypRAPTOR fill accumulator poisoned");
                 acc.attempted+=1;
                 acc.anchors+=anchors;
@@ -1425,6 +1483,58 @@ fn compute_incident_fills(
     }).collect()
 }
 
+// Compare, per completed cell and per real service day D, the stop events a
+// per-day fill-in would keep with those kept by the current all-day union.
+// Events are (witnessed trip, position) pairs whose trip runs on day D.
+fn day_diagnostics(tt:&ZeroCopyTimetable<'_>,cells:&[u8],groups:&[Vec<usize>],fills:&[Option<Fill>])->serde_json::Value {
+    let days=(tt.header().day_count as usize).min(64);
+    let events=DAY_EVENTS.lock().expect("day diagnostics poisoned");
+    let active=|t:u32,d:usize|{
+        let cal=tt.transport_traffic_days()[t as usize].idx();
+        tt.bitfields()[cal].test(d)
+    };
+    let n=groups.len();
+    let mut union=vec![vec![0u64;days];n];
+    let mut per_day=vec![vec![0u64;days];n];
+    let mut routes_union=vec![HashSet::<u32>::new();n];
+    let mut routes_day=vec![vec![HashSet::<u32>::new();days];n];
+    for (&(route,t,_),&mask) in events.iter() {
+        let c=cells[route as usize] as usize;
+        routes_union[c].insert(route);
+        for d in 0..days {
+            if !active(t,d){continue;}
+            union[c][d]+=1;
+            if mask&(1u64<<d)!=0 { per_day[c][d]+=1; routes_day[c][d].insert(route); }
+        }
+    }
+    let mut full=vec![vec![0u64;days];n];
+    for (c,rs) in groups.iter().enumerate() {
+        for &r in rs {
+            let stops=tt.stops_on(RouteIdx(r as u32)).len() as u64;
+            let range=tt.route_transport_ranges()[r];
+            for t in range.from..range.to {
+                for d in 0..days { if active(t,d){ full[c][d]+=stops; } }
+            }
+        }
+    }
+    let ratio=|a:u64,b:u64| if b==0 {serde_json::Value::Null} else {serde_json::json!((a as f64/b as f64*1000.0).round()/1000.0)};
+    let mut rows=Vec::new();
+    let (mut tot_full,mut tot_union,mut tot_day)=(0u64,0u64,0u64);
+    for c in 0..n {
+        let complete=fills[c].as_ref().is_some_and(|f|f.complete);
+        let f:u64=full[c].iter().sum(); let u:u64=union[c].iter().sum(); let p:u64=per_day[c].iter().sum();
+        let routes_day_avg=routes_day[c].iter().map(|s|s.len() as f64).sum::<f64>()/days.max(1) as f64;
+        if complete { tot_full+=f; tot_union+=u; tot_day+=p; }
+        rows.push(serde_json::json!({"cell":c,"complete":complete,"full_events":f,"union_events":u,"per_day_events":p,
+            "union_share_of_cell":ratio(u,f),"per_day_share_of_cell":ratio(p,f),"per_day_vs_union":ratio(p,u),
+            "routes_full":groups[c].len(),"routes_union":routes_union[c].len(),"routes_per_day_avg":(routes_day_avg*10.0).round()/10.0}));
+    }
+    serde_json::json!({"days":days,"witness_keys":events.len(),
+        "complete_cells":{"full_events":tot_full,"union_events":tot_union,"per_day_events":tot_day,
+            "union_share_of_cell":ratio(tot_union,tot_full),"per_day_share_of_cell":ratio(tot_day,tot_full),"per_day_vs_union":ratio(tot_day,tot_union)},
+        "cells":rows})
+}
+
 pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
     let mapped = super::timetable_mmap::MappedTimetable::open(timetable)?;
     let tt = mapped.view()?;
@@ -1509,6 +1619,11 @@ pub fn build_for_timetable(timetable: &Path, output: &Path) -> Result<()> {
         }
     }else{
         anyhow::bail!("MHYPRAPTOR_FILL_VARIANT must be incident or one-cell");
+    }
+    if day_diagnostics_enabled() {
+        let report=day_diagnostics(&tt,&cells,&groups,&fills);
+        eprintln!("HypRAPTOR day diagnostics: {report}");
+        std::fs::write(output.with_extension("day-diagnostics.json"),serde_json::to_vec_pretty(&report)?)?;
     }
     // Keep the old stats schema for comparison; no global profile is run.
     let root=Fill{routes:(0..route_count as u32).collect(),events:Vec::new(),complete:false,structural_coverage:false,cutstops:0,sources_completed:0,witnessed_routes:0,anchors:0};
@@ -2251,12 +2366,18 @@ mod tests {
         let mut count=0;
         let mut anchor_count=0;
         let mut witnesses=Witnesses::new();
+        let mut day_events=DayEvents::new();
         let mut workspace=ProfileWorkspace::new(net.stops.len(),net.allowed.len());
         assert!(profile_source(&tt,&index,&net,2,&days,base+DAY,deadline,
-            None,false,&mut workspace,&mut retained,&mut count,&mut anchor_count,&mut witnesses));
+            None,false,&mut workspace,&mut retained,&mut count,&mut anchor_count,&mut witnesses,
+            Some(&mut day_events)));
         assert_eq!(anchor_count,1);
         assert_eq!(retained,vec![false,true]);
         assert_eq!(witnesses[&1][&1].iter().copied().collect::<Vec<_>>(),vec![0,1]);
+        // Every witnessed (route, trip, position) carries the days it is needed on.
+        let keys:BTreeSet<_>=day_events.keys().copied().collect();
+        assert_eq!(keys,BTreeSet::from([(1,1,0),(1,1,1)]));
+        assert!(day_events.values().all(|&mask|mask!=0));
     }
     #[test]
     fn unchanged_first_boarding_selection_reuses_prior_profile_labels(){
@@ -2283,7 +2404,7 @@ mod tests {
         let mut witnesses=Witnesses::new();
         assert!(profile_source(&tt,&index,&net,2,&days,base+DAY,deadline,
             Some(&cache),false,&mut workspace,&mut retained,&mut found,&mut anchors,
-            &mut witnesses));
+            &mut witnesses,None));
         assert_eq!(anchors,2);
         assert_eq!(workspace.first_round_scans,1);
         assert_eq!(workspace.first_round_reused,1);
@@ -2417,9 +2538,9 @@ mod tests {
     #[test]
     fn path_retention_preserves_every_ride_and_counts_once() {
         let c=PathWitness::default()
-            .append(Ride{route:1,transport:7,board:0,alight:2})
-            .append(Ride{route:3,transport:9,board:1,alight:3})
-            .append(Ride{route:1,transport:8,board:2,alight:4});
+            .append(Ride{route:1,transport:7,board:0,alight:2,day:0})
+            .append(Ride{route:3,transport:9,board:1,alight:3,day:0})
+            .append(Ride{route:1,transport:8,board:2,alight:4,day:0});
         let mut mask=vec![false;5];
         let mut count=0;
         let mut events=Witnesses::new();
@@ -2427,7 +2548,11 @@ mod tests {
         retain_path(&c,&mut mask,&mut count,&mut events);
         assert_eq!(events[&1][&7].iter().copied().collect::<Vec<_>>(),vec![0,2]);
         assert_eq!(events[&1][&8].iter().copied().collect::<Vec<_>>(),vec![2,4]);
-        let grouped=group_witnesses(1,events.remove(&1).unwrap());
+        let union=group_witnesses_with(1,events[&1].clone(),true);
+        assert_eq!(union.groups.len(),1);
+        assert_eq!(union.groups[0].positions,vec![0,2,4]);
+        assert_eq!(union.groups[0].transports,vec![7,8]);
+        let grouped=group_witnesses_with(1,events.remove(&1).unwrap(),false);
         assert_eq!(grouped.groups.len(),2);
         assert_eq!(grouped.groups[0].transports,vec![7]);
         assert_eq!(grouped.groups[1].transports,vec![8]);

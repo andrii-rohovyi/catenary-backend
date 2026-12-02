@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import random
 from pathlib import Path
 import re
 import shutil
@@ -296,6 +297,7 @@ def preprocessing_artifacts(sidecar):
         (".partition-diagnostics.json", "mt-kahypar-partition-diagnostics.json"),
         (".boundary-diagnostics.json", "partition-boundary-diagnostics.json"),
         (".diagnostics.json", "partition-layout-diagnostics.json"),
+        (".day-diagnostics.json", "day-diagnostics.json"),
     ):
         yield sidecar.with_suffix(suffix), OUT / name
 
@@ -407,6 +409,43 @@ def queries(day):
         path = OUT / f"{name}-request.json"
         dump(path, request)
         yield name, path
+    yield from random_queries(day)
+
+def random_queries(day):
+    """Seeded random pairs of served stops, 3-120 km apart, 06:00-20:00 local."""
+    count = int(os.environ.get("BENCH_RANDOM_QUERIES", "0"))
+    if count <= 0:
+        return
+    rows = sql(database("main"), "SELECT ST_Y(point), ST_X(point) FROM gtfs.stops "
+               "WHERE point IS NOT NULL AND (cardinality(route_types) > 0 OR cardinality(children_route_types) > 0) "
+               "ORDER BY onestop_feed_id, gtfs_id").splitlines()
+    stops = sorted({(round(float(a), 6), round(float(b), 6)) for a, b in (r.split("|") for r in rows)})
+    assert len(stops) > 100, f"too few served stops: {len(stops)}"
+    rng = random.Random(20261202)
+    midnight = datetime(day.year, day.month, day.day, tzinfo=ZoneInfo("Europe/Zurich"))
+    made = 0
+    while made < count:
+        a, b = rng.sample(stops, 2)
+        km = haversine_km(a, b)
+        minute = rng.randrange(6 * 60, 20 * 60)
+        if not 3 <= km <= 120:
+            continue
+        name = f"random-{made:03d}"
+        request = {"from": {"lat": a[0], "lon": a[1]}, "to": {"lat": b[0], "lon": b[1]},
+                   "departure_unix_seconds": int((midnight + timedelta(minutes=minute)).timestamp()),
+                   "access": [], "egress": [], "direct_walk_seconds": None}
+        path = OUT / f"{name}-request.json"
+        dump(path, request)
+        made += 1
+        yield name, path
+
+def haversine_km(a, b):
+    lat1, lon1, lat2, lon2 = map(math.radians, (*a, *b))
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 2 * 6371.0 * math.asin(math.sqrt(h))
+
+def group_of(name):
+    return "random" if name.startswith("random-") else "urban" if name in URBAN else "intercity"
 
 def query(mode, name, request, iteration, partition_enabled=True):
     label = mode if partition_enabled else "same-engine-unpartitioned"
@@ -462,10 +501,11 @@ def query(mode, name, request, iteration, partition_enabled=True):
     for key in TIMING_FIELDS:
         assert isinstance(timing[key], (float, int)) and math.isfinite(timing[key]) and timing[key] >= 0
     itineraries = response["itineraries"]
-    assert itineraries, f"{prefix}: no transit itineraries; inspect logs"
+    # Random pairs may legitimately have no transit itinerary at that time.
+    assert itineraries or name.startswith("random-"), f"{prefix}: no transit itineraries; inspect logs"
     # Compare Pareto objectives, not volatile internal source attempt IDs.
     signature = sorted({(i["startTime"], i["endTime"], i["transfers"]) for i in itineraries})
-    return signature, {"route": name, "group": "urban" if name in URBAN else "intercity", "variant": label, "round": iteration,
+    return signature, {"route": name, "group": group_of(name), "variant": label, "round": iteration,
                        "journey_count": len(itineraries), "cli_wall_ms": wall, **timing}
 
 def percentile(xs, p):
@@ -520,8 +560,10 @@ def report(rows, builds, parity_errors):
               "See builds-and-sizes.json for binary sizes and partition preprocessing.",
               "", "| Group | Routes | Geometric mean RAPTOR speedup | Geometric mean query speedup |",
               "|---|---:|---:|---:|"]
-    for group in ("urban", "intercity"):
+    for group in ("urban", "intercity", "random"):
         names = sorted({r["route"] for r in rows if r["group"] == group})
+        if not names:
+            continue
         ratios = []
         for metric in ("raptor_ms", "query_total_ms"):
             ratios.append(statistics.geometric_mean(
@@ -529,6 +571,30 @@ def report(rows, builds, parity_errors):
                 / statistics.median(r[metric] for r in rows if r["route"] == n and r["variant"] == "mhypraptor")
                 for n in names))
         lines.append(f"| {group} | {len(names)} | {ratios[0]:.3f}x | {ratios[1]:.3f}x |")
+    lines += ["", "| Group | Queries | Active cells: median | All cells active (no pruning) | Allowed routes share (median) |",
+              "|---|---:|---:|---:|---:|"]
+    for group in ("urban", "intercity", "random"):
+        first = {}
+        for r in experimental:
+            if r["group"] == group and r["active_cells"] is not None:
+                first.setdefault(r["route"], r)
+        if not first:
+            continue
+        active = [r["active_cells"] for r in first.values()]
+        full = sum(r["active_cells"] == r["total_cells"] for r in first.values())
+        share = statistics.median(r["allowed_routes"] / r["total_routes"] for r in first.values())
+        lines.append(f"| {group} | {len(first)} | {statistics.median(active):.0f}/{next(iter(first.values()))['total_cells']} | {full}/{len(first)} | {share:.3f} |")
+    day_report = WORK / "mhypraptor" / "switzerland.mhypraptor.day-diagnostics.json"
+    if day_report.exists():
+        d = json.loads(day_report.read_text())
+        t = d["complete_cells"]
+        lines += ["", f"### Per-day fill-in diagnostic (grouping: {os.environ.get('MHYPRAPTOR_GROUPING', 'exact')})", "",
+                  "Stop events summed over all service days. union = current fill-in (witnesses from any day); per-day = only witnesses needed on that day.", "",
+                  "| Cell | Complete | Union share of cell | Per-day share of cell | Per-day / union | Routes: cell / union / per-day avg |",
+                  "|---|---|---:|---:|---:|---|"]
+        for c in d["cells"]:
+            lines.append(f"| {c['cell']} | {c['complete']} | {c['union_share_of_cell']} | {c['per_day_share_of_cell']} | {c['per_day_vs_union']} | {c['routes_full']} / {c['routes_union']} / {c['routes_per_day_avg']} |")
+        lines.append(f"| all complete | — | {t['union_share_of_cell']} | {t['per_day_share_of_cell']} | {t['per_day_vs_union']} | — |")
     text = "\n".join(lines) + "\n"
     (OUT / "summary.md").write_text(text)
     if os.environ.get("GITHUB_STEP_SUMMARY"):

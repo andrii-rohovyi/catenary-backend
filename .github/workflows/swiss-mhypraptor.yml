@@ -72,13 +72,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # on: production engine. off: destination lower bounds zeroed in the
-        # experimental binary (classic target pruning), for both the HypRAPTOR
-        # and the same-binary unpartitioned control.
-        lower_bounds: [on, off]
+        # T-REX compact layout graph partition (footpaths contracted, edges =
+        # route segments weighted by trips); vertex weight = stops (as in
+        # T-REX) or stop events (transit-mass balance).
+        trex_weight: [stops, events]
     env:
       MHYPRAPTOR_GROUPING: exact
-      EXP_DISABLE_LOWER_BOUNDS: ${{ matrix.lower_bounds == 'off' && '1' || '0' }}
+      EXP_DISABLE_LOWER_BOUNDS: '0'
+      MHYPRAPTOR_PARTITION_MODEL: trex
+      MHYPRAPTOR_TREX_VERTEX_WEIGHT: ${{ matrix.trex_weight }}
       MHYPRAPTOR_DAY_DIAGNOSTICS: '1'
       BENCH_RANDOM_QUERIES: '60'
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
@@ -104,7 +106,7 @@ jobs:
       MHYPRAPTOR_PARTITION_FOOTPATH_METERS: ${{ inputs.partition_footpath_meters || 'all' }}
       MHYPRAPTOR_PARTITION_THREADS: ${{ inputs.partition_threads || '2' }}
       MHYPRAPTOR_PARTITION_EPSILON: ${{ inputs.partition_epsilon || '0.20' }}
-      MHYPRAPTOR_MIN_CELL_FRACTION: '0.25'
+      MHYPRAPTOR_MIN_CELL_FRACTION: '0.05'
       # The pinned flow refinement assumes positive node weights. Keep the
       # verified preset without flow for zero-weight footpath vertices.
       MHYPRAPTOR_PARTITION_PRESET: 'deterministic'
@@ -204,7 +206,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: swiss-mhypraptor-lb-${{ matrix.lower_bounds }}
+          name: swiss-mhypraptor-trex-${{ matrix.trex_weight }}
           path: benchmark-results/
           if-no-files-found: warn
           retention-days: 14

@@ -143,6 +143,11 @@ struct Hypergraph {
     // Undirected endpoint pairs are only a diagnostic view of transfers.
     transfer_pairs: Vec<(usize,usize)>,
     partition_transfer_pairs:Vec<(usize,usize)>,
+    // T-REX compact layout graph inputs (Sauer, Steil, Witt 2026): stop
+    // sequence and trip-instance count per local route, parent station.
+    route_stops:Vec<Vec<usize>>,
+    route_trips:Vec<u64>,
+    stop_parent:Vec<Option<usize>>,
 }
 
 // Delling et al., ATMOS 2017, section 4.1.2: a vertex for every route and
@@ -182,6 +187,7 @@ fn assemble_hypergraph(
         stop_routes,full_directed_footpath_count:footpath_vertices.len(),
         footpath_vertices,stop_hyperedges,
         transfer_pairs:pairs.clone(),partition_transfer_pairs:pairs,
+        route_stops:Vec::new(),route_trips:Vec::new(),stop_parent:Vec::new(),
     }
 }
 
@@ -278,6 +284,11 @@ fn hypergraph(tt: &ZeroCopyTimetable<'_>,min_core_km:f64,footpath_limit:Option<f
     graph.local_to_global=local_to_global;
     graph.transfer_pairs=transfer_pairs;
     graph.full_directed_footpath_count=footpaths.len();
+    graph.route_stops=graph.local_to_global.iter().map(|&r|tt.stops_on(RouteIdx(r as u32))
+        .iter().map(|s|s.location().idx()).collect()).collect();
+    graph.route_trips=graph.local_to_global.iter().map(|&r|instances[r]).collect();
+    graph.stop_parent=tt.location_parent().iter().map(|p|
+        (*p!=LocationIdx::INVALID && p.idx()<n).then(||p.idx())).collect();
     eprintln!("HypRAPTOR Mt-KaHyPar graph local_routes={} full_directed_footpaths={} partition_footpath_vertices={} partition_footpath_limit_m={footpath_limit:?} logical_stop_hyperedges={} nontrivial_merged_hyperedges={} transit_weight={} footpath_weight=0",graph.route_count,graph.full_directed_footpath_count,graph.footpath_vertices.len(),n,graph.edges.len(),graph.node_weights.iter().sum::<u64>());
     graph
 }

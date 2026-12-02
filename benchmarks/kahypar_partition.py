@@ -50,7 +50,15 @@ def partition_settings():
         raise ValueError("MHYPRAPTOR_MIN_CELL_FRACTION must be in (0, 1]")
     factors = tuple(map(int, os.environ.get("MHYPRAPTOR_PARTITION_FACTORS", "8").split(",")))
     validate_factors(factors)
+    model = os.environ.get("MHYPRAPTOR_PARTITION_MODEL", "hypergraph")
+    if model not in ("hypergraph", "trex"):
+        raise ValueError("MHYPRAPTOR_PARTITION_MODEL must be hypergraph or trex")
+    vertex_weight = os.environ.get("MHYPRAPTOR_TREX_VERTEX_WEIGHT", "stops")
+    if vertex_weight not in ("stops", "events"):
+        raise ValueError("MHYPRAPTOR_TREX_VERTEX_WEIGHT must be stops or events")
     return {"engine": "Mt-KaHyPar", "version": installed, "preset": preset,
+            "model": model, "trex_vertex_weight": vertex_weight,
+            "trex_preset": "highest_quality",
             "objective": "CUT", "threads": min(requested, available),
             "requested_threads": requested, "epsilon": epsilon,
             "seeds": list(SEEDS), "factors": list(factors),
@@ -257,6 +265,100 @@ def partition_quality(graph, cells, *, selected_only=False):
             "transit_balance": max(mass) / min(mass)}
 
 
+def trex_layout_graph(graph, vertex_weight):
+    """T-REX compact layout graph (TREXData.h::createCompactLayoutGraph).
+
+    Stops joined by a footpath (and stops of one parent station) are
+    contracted into one vertex, so no transfer can span two cells. Edges join
+    consecutive stops of a route, weighted with the number of trips. Vertex
+    weight: number of stops (as in T-REX) or stop events.
+    """
+    stops = len(graph["stop_routes"])
+    parent = list(range(stops))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        a, b = find(a), find(b)
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+
+    for s, p in enumerate(graph.get("stop_parent", [])):
+        if p is not None:
+            union(s, p)
+    for a, b in graph.get("partition_transfer_pairs", graph["transfer_pairs"]):
+        union(a, b)
+    served = [bool(routes) for routes in graph["stop_routes"]]
+    trips = graph["route_trips"]
+    events = [0] * stops
+    for r, seq in enumerate(graph["route_stops"]):
+        for s in seq:
+            events[s] += trips[r]
+    index, cluster = {}, [0] * stops
+    for s in range(stops):
+        cluster[s] = index.setdefault(find(s), len(index))
+    weights = [0] * len(index)
+    sizes = [0] * len(index)
+    for s in range(stops):
+        sizes[cluster[s]] += 1
+        weights[cluster[s]] += events[s] if vertex_weight == "events" else int(served[s])
+    weights = [max(1, w) for w in weights]
+    edges = {}
+    for r, seq in enumerate(graph["route_stops"]):
+        for a, b in zip(seq, seq[1:]):
+            ca, cb = cluster[a], cluster[b]
+            if ca != cb:
+                key = (min(ca, cb), max(ca, cb))
+                edges[key] = edges.get(key, 0) + max(1, trips[r])
+    if sum(edges.values()) > LIMIT:
+        factor = LIMIT / sum(edges.values()) / 2
+        edges = {k: max(1, int(v * factor)) for k, v in edges.items()}
+    if sum(weights) > LIMIT:
+        factor = LIMIT / sum(weights) / 2
+        weights = [max(1, int(w * factor)) for w in weights]
+    return cluster, weights, edges, max(sizes)
+
+
+def trex_partition(graph, k, seed, settings):
+    """Partition the T-REX layout graph; assign each route to the cell that
+    holds the majority of its stops. Returns cells for every hypergraph vertex
+    (footpath vertices get the cell of route 0, so no footpath-only cell)."""
+    global _initializer, _initialized_threads
+    cluster, weights, edges, largest = trex_layout_graph(graph, settings["trex_vertex_weight"])
+    threads = settings["threads"]
+    if _initializer is None:
+        _initializer = mtkahypar.initialize(threads)
+        _initialized_threads = threads
+    mtkahypar.set_seed(seed)
+    context = _initializer.context_from_preset(mtkahypar.PresetType.HIGHEST_QUALITY)
+    context.set_partitioning_parameters(k, settings["epsilon"], mtkahypar.Objective.CUT)
+    context.logging = False
+    pairs = list(edges)
+    layout = _initializer.create_graph(context, len(weights), len(pairs), pairs,
+                                       weights, [edges[e] for e in pairs])
+    result = layout.partition(context)
+    block = [result.block_id(v) for v in range(len(weights))]
+    n = graph["route_count"]
+    cells = []
+    for seq in graph["route_stops"]:
+        votes = [0] * k
+        for s in seq:
+            votes[block[cluster[s]]] += 1
+        cells.append(max(range(k), key=lambda c: (votes[c], -c)))
+    if set(cells) != set(range(k)):
+        raise ValueError("T-REX layout partition left a cell without routes")
+    cells += [cells[0]] * (len(graph["node_weights"]) - n)
+    stats = {"layout_vertices": len(weights), "layout_edges": len(pairs),
+             "largest_cluster_stops": largest, "layout_cut": result.cut(),
+             "layout_block_weights": [result.block_weight(c) for c in range(k)]}
+    print(f"T-REX layout graph seed={seed}: {json.dumps(stats)}", flush=True)
+    return cells, stats
+
+
 def choose_partition(graph, factors, *, settings=None, diagnostics=None):
     settings = dict(partition_settings() if settings is None else settings)
     settings["factors"] = list(factors)
@@ -281,8 +383,22 @@ def choose_partition(graph, factors, *, settings=None, diagnostics=None):
         candidate = {"seed": seed}
         report["candidates"].append(candidate)
         try:
-            levels = partition(graph, factors, seed=seed, settings=settings)
-            metrics = partition_metrics(graph, levels[-1], factors[0], settings["epsilon"])
+            if settings.get("model") == "trex":
+                cells, layout_stats = trex_partition(graph, factors[0], seed, settings)
+                levels = [cells]
+                mass = [0] * factors[0]
+                for cell, weight in zip(cells, graph["node_weights"]):
+                    mass[cell] += weight
+                cut_edges = [len({cells[v] for v in vertices}) > 1 for vertices, _ in graph["edges"]]
+                metrics = {"weighted_cut": weighted_cut(graph["edges"], cells),
+                           "cut_hyperedges": sum(cut_edges), "cell_weights": mass,
+                           "transit_balance": max(mass) / max(1, min(mass)),
+                           "cut_stops": sum(e is not None and cut_edges[e]
+                                            for e in graph.get("stop_hyperedges", [])),
+                           **layout_stats}
+            else:
+                levels = partition(graph, factors, seed=seed, settings=settings)
+                metrics = partition_metrics(graph, levels[-1], factors[0], settings["epsilon"])
             actual = partition_quality(graph, levels[-1]) if "route_count" in graph else None
             if min(metrics["cell_weights"]) < min_fraction * sum(graph["node_weights"]) / factors[0]:
                 raise ValueError("transit cell mass below configured minimum fraction of average")

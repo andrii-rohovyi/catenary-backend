@@ -148,8 +148,8 @@ jobs:
       - name: Install Mt-KaHyPar and test benchmark helpers
         run: |
           python3 -m pip install 'osmium==4.3.2' 'mtkahypar==1.7.1'
-          python3 -m unittest discover -s benchmarks -p test_kahypar_partition.py -v
-          python3 -m unittest discover -s benchmarks -p test_swiss_mhypraptor.py -v
+          MHYPRAPTOR_PARTITION_MODEL=hypergraph python3 -m unittest discover -s benchmarks -p test_kahypar_partition.py -v
+          MHYPRAPTOR_PARTITION_MODEL=hypergraph python3 -m unittest discover -s benchmarks -p test_swiss_mhypraptor.py -v
           python3 -m unittest discover -s benchmarks -p test_check_swiss_osm.py -v
           python3 -m unittest discover -s benchmarks -p test_swiss_osm_providers.py -v
       - name: Prepare and verify shared Swiss benchmark inputs

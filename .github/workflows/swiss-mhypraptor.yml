@@ -198,7 +198,7 @@ jobs:
           cargo build --release --manifest-path src/osm_manager/Cargo.toml --bin osm_manager
           bash src/osm_manager/build_matched_extractor.sh
           cargo test --release --lib routing_common::mhypraptor
-          MHYPRAPTOR_KAHYPAR_HELPER="$GITHUB_WORKSPACE/benchmarks/kahypar_partition.py" cargo test --release --lib mt_kahypar_partitions_the_rust_exported_hypergraph -- --ignored
+          MHYPRAPTOR_PARTITION_MODEL=hypergraph MHYPRAPTOR_KAHYPAR_HELPER="$GITHUB_WORKSPACE/benchmarks/kahypar_partition.py" cargo test --release --lib mt_kahypar_partitions_the_rust_exported_hypergraph -- --ignored
           cargo test --release --lib routing_common::routing_index
       - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, partition and benchmark
         run: python3 benchmarks/swiss_mhypraptor.py --use-prepared-inputs

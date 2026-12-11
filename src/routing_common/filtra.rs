@@ -63,27 +63,27 @@ impl FiltraResult {
 }
 
 /// One FIFO transport chain, expanded to concrete vehicle instances.
-struct Line {
-    stops: Vec<u32>,
-    board: Vec<bool>,
-    alight: Vec<bool>,
+pub(super) struct Line {
+    pub(super) stops: Vec<u32>,
+    pub(super) board: Vec<bool>,
+    pub(super) alight: Vec<bool>,
     /// Events per instance: `[dep 0, arr 1, dep 1, ..., arr n-1]`.
-    width: usize,
+    pub(super) width: usize,
     /// Instance-major, seconds relative to `Network::origin`, sorted by
     /// departure (FIFO within a chain).
-    times: Vec<i32>,
-    count: usize,
+    pub(super) times: Vec<i32>,
+    pub(super) count: usize,
 }
 
 impl Line {
-    fn dep(&self, instance: usize, pos: usize) -> i32 {
+    pub(super) fn dep(&self, instance: usize, pos: usize) -> i32 {
         self.times[instance * self.width + 2 * pos]
     }
-    fn arr(&self, instance: usize, pos: usize) -> i32 {
+    pub(super) fn arr(&self, instance: usize, pos: usize) -> i32 {
         self.times[instance * self.width + 2 * pos - 1]
     }
     /// Earliest instance departing `pos` at or after `t`.
-    fn earliest(&self, pos: usize, t: i32) -> Option<usize> {
+    pub(super) fn earliest(&self, pos: usize, t: i32) -> Option<usize> {
         let (mut lo, mut hi) = (0, self.count);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -97,23 +97,23 @@ impl Line {
     }
 }
 
-struct Network<'a> {
-    tt: ZeroCopyTimetable<'a>,
-    origin: i64,
-    speed_mm_s: u32,
-    lines: Vec<Line>,
+pub(super) struct Network<'a> {
+    pub(super) tt: ZeroCopyTimetable<'a>,
+    pub(super) origin: i64,
+    pub(super) speed_mm_s: u32,
+    pub(super) lines: Vec<Line>,
     /// CSR: location -> (line, position).
-    at_offsets: Vec<u32>,
-    at: Vec<(u32, u32)>,
+    pub(super) at_offsets: Vec<u32>,
+    pub(super) at: Vec<(u32, u32)>,
     /// Same-stop change time, or `None` if prohibited.
-    change: Vec<Option<u32>>,
-    fp_offsets: Vec<u32>,
+    pub(super) change: Vec<Option<u32>>,
+    pub(super) fp_offsets: Vec<u32>,
     /// Per footpath: (target, effective duration or NONE if prohibited).
-    fp: Vec<(u32, u32)>,
+    pub(super) fp: Vec<(u32, u32)>,
 }
 
 impl<'a> Network<'a> {
-    fn build(tt: ZeroCopyTimetable<'a>, opts: &FiltraOptions, speed_mm_s: u32) -> Self {
+    pub(super) fn build(tt: ZeroCopyTimetable<'a>, opts: &FiltraOptions, speed_mm_s: u32) -> Self {
         let base = i64::from(tt.header().first_utc_day) * DAY;
         let origin = opts.from_unix - DAY;
         let latest = opts.to_unix + opts.horizon_seconds;
@@ -223,10 +223,10 @@ impl<'a> Network<'a> {
         }
     }
 
-    fn lines_at(&self, x: usize) -> &[(u32, u32)] {
+    pub(super) fn lines_at(&self, x: usize) -> &[(u32, u32)] {
         &self.at[self.at_offsets[x] as usize..self.at_offsets[x + 1] as usize]
     }
-    fn footpaths(&self, x: usize) -> std::ops::Range<usize> {
+    pub(super) fn footpaths(&self, x: usize) -> std::ops::Range<usize> {
         self.fp_offsets[x] as usize..self.fp_offsets[x + 1] as usize
     }
 }
@@ -1317,5 +1317,127 @@ mod tests {
     #[test]
     fn filtered_footpaths_keep_profiles_for_any_egress() {
         check(false);
+    }
+
+    fn random_query(rng: &mut Rng, base: i64) -> Option<Query> {
+        let o = rng.next(36) as u32;
+        let d = rng.next(36) as u32;
+        (o != d).then(|| Query {
+            allowed_modes: u16::MAX,
+            departure_unix_seconds: base + 5 * 3600 + rng.next(12 * 3600) as i64,
+            access: vec![WalkingEndpoint { stop: LocationIdx(o), seconds: rng.next(200) as u32 }],
+            egress: vec![WalkingEndpoint { stop: LocationIdx(d), seconds: rng.next(200) as u32 }],
+            direct_walk_seconds: Some(10 * DAY as u32),
+            max_boardings: 5,
+            max_duration_seconds: 12 * 3600,
+        })
+    }
+
+    /// Speed ranges (Delay-ULTRA style): at every speed of the range, the
+    /// footpaths with `min <= v <= max` give the full graph's profiles.
+    #[test]
+    fn speed_ranges_preserve_profiles_at_every_speed() {
+        use crate::routing_common::filtra_ranges;
+        use crate::routing_common::pruning_experiment::{Config, scoped};
+        let base = i64::from(BASE_DAY) * DAY;
+        let opts = FiltraOptions { from_unix: base, to_unix: base + 2 * DAY, horizon_seconds: DAY, egress_witness: false };
+        let (lo, hi) = (500, 2000);
+        let speeds = [500u32, 501, 730, 999, 1000, 1200, 1370, 1811, 1999, 2000];
+        let (mut total, mut needed, mut used, mut exact, mut compared, mut nonempty) = (0, 0, 0, 0, 0, 0);
+        for seed in 1..=8u64 {
+            let bytes = network(seed, 36, 30).encode().unwrap();
+            let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+            let grid = filtra_ranges::default_witness_speeds(lo, hi, 4);
+            let ranges = filtra_ranges::compute(tt, &opts, lo, hi, &grid);
+            total += ranges.min.len() * speeds.len();
+            needed += ranges.annotated();
+            let full_topology = LowerBoundTopology::build(&tt);
+            for &speed in &speeds {
+                let keep = ranges.keep_at(speed);
+                used += keep.iter().filter(|&&k| k).count();
+                exact += compute_at_speed(tt, &opts, speed).kept();
+                let mut reduced = bytes.clone();
+                rewrite_footpaths(&mut reduced, &keep).unwrap();
+                let small = ZeroCopyTimetable::new(&reduced).unwrap();
+                let small_topology = LowerBoundTopology::build(&small);
+                let cfg = Config::production(speed as f32 / 1000.0, false).unwrap();
+                assert_eq!(cfg.speed_mm_s, speed);
+                let mut rng = Rng(seed * 7919 + u64::from(speed));
+                for _ in 0..12 {
+                    let Some(q) = random_query(&mut rng, base) else { continue };
+                    for reverse in [false, true] {
+                        let mut q = q.clone();
+                        if reverse {
+                            q.departure_unix_seconds += 4 * 3600;
+                        }
+                        let full = scoped(cfg, || frontier(&tt, &full_topology, &q, reverse));
+                        let filtered = scoped(cfg, || frontier(&small, &small_topology, &q, reverse));
+                        assert_eq!(full, filtered, "seed={seed} speed={speed} reverse={reverse}");
+                        compared += 1;
+                        nonempty += usize::from(!full.is_empty());
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "speed ranges: {needed} edges needed at some speed; per query speed {used} used vs {exact} exact, of {total}; {compared} profiles ({nonempty} non-empty)"
+        );
+        assert!(used < total, "nothing was filtered");
+        assert!(nonempty * 3 > compared, "too few journeys to be meaningful");
+    }
+
+    /// The production path: range annotations materialise one adjacency per
+    /// requested speed, are used inside the range and fall back outside it.
+    #[test]
+    fn speed_range_views_are_used_inside_the_range_only() {
+        use crate::routing_common::filtra_ranges;
+        use crate::routing_common::filtra_sidecar::PersistedRanges;
+        use crate::routing_common::precomputed_pruning::Window;
+        use crate::routing_common::pruning_experiment::{Config, scoped};
+        let base = i64::from(BASE_DAY) * DAY;
+        let opts = FiltraOptions { from_unix: base, to_unix: base + 2 * DAY, horizon_seconds: DAY, egress_witness: false };
+        let mut used = 0u64;
+        for seed in 1..=3u64 {
+            let bytes = network(seed, 36, 30).encode().unwrap();
+            let tt = ZeroCopyTimetable::new(&bytes).unwrap();
+            let topology = LowerBoundTopology::build(&tt);
+            let transports = topology.transport_index();
+            let prep = transports.precomputed_pruning.get_or_init(Default::default);
+            let ranges = filtra_ranges::compute(tt, &opts, 700, 1800, &[700, 1000, 1400]);
+            prep.prepare_ranges(&tt, Window { from: base, to: base + 2 * DAY },
+                PersistedRanges { ranges, build_ms: 0.0, bytes: 0 }).unwrap();
+            assert_eq!(prep.get_at(&tt, 699).len(), 0);
+            assert_eq!(prep.get_at(&tt, 1801).len(), 0);
+            let a = prep.get_at(&tt, 1190);
+            let b = prep.get_at(&tt, 1190);
+            assert!(std::sync::Arc::ptr_eq(&a[0], &b[0]), "views are cached per speed");
+            let mut rng = Rng(seed * 104_729 + 11);
+            for _ in 0..10 {
+                let Some(q) = random_query(&mut rng, base) else { continue };
+                for speed in [0.699f32, 0.7, 0.91, 1.19, 1.37, 1.8, 1.801] {
+                    for reverse in [false, true] {
+                        let mut q = q.clone();
+                        if reverse {
+                            q.departure_unix_seconds += 4 * 3600;
+                        }
+                        let full = scoped(Config::production(speed, false).unwrap(), || frontier(&tt, &topology, &q, reverse));
+                        let (filtered, stats) = scoped(Config::production(speed, true).unwrap(), || {
+                            route_pong_with_stats_precomputed(&tt, &q, ProfileOptions {
+                                search_window_seconds: 2 * 3600, min_itineraries: 1, timeout_seconds: 60,
+                                ..ProfileOptions::default()
+                            }, reverse, Some(&topology)).unwrap()
+                        });
+                        let filtered: BTreeSet<_> = filtered.iter().filter(|j| j.boardings > 0)
+                            .map(|j| (j.departure_unix_seconds, j.arrival_unix_seconds, j.boardings)).collect();
+                        assert_eq!(full, filtered, "seed={seed} speed={speed} reverse={reverse}");
+                        if !(0.7..=1.8).contains(&speed) {
+                            assert_eq!(stats.filtra_graph_points, 0);
+                        }
+                        used += stats.filtra_graph_points;
+                    }
+                }
+            }
+        }
+        assert!(used > 0, "range views were never used");
     }
 }

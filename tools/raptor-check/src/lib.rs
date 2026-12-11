@@ -50,6 +50,8 @@ pub mod routing_index;
 pub mod pruning_experiment;
 #[path = "../../../src/routing_common/filtra.rs"]
 pub mod filtra;
+#[path = "../../../src/routing_common/filtra_ranges.rs"]
+pub mod filtra_ranges;
 #[path = "../../../src/routing_common/filtra_sidecar.rs"]
 pub mod filtra_sidecar;
 #[path = "../../../src/routing_common/precomputed_pruning.rs"]
@@ -58,6 +60,7 @@ pub mod precomputed_pruning;
 pub mod routing_common {
     pub use crate::pruning_experiment;
     pub use crate::filtra;
+    pub use crate::filtra_ranges;
     pub use crate::filtra_sidecar;
     pub use crate::precomputed_pruning;
     pub use crate::mmap_residency;

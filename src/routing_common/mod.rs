@@ -46,5 +46,6 @@ pub mod osr_graph_identity;
 pub mod pruning_experiment;
 
 pub(crate) mod filtra;
+pub(crate) mod filtra_ranges;
 pub mod filtra_sidecar;
 pub(crate) mod precomputed_pruning;

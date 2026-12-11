@@ -82,12 +82,17 @@ jobs:
           - speed: '1.4,1.63,1.81,2.0,2.01'
             profile: interval-1400-2000
             interval: '1400:2000'
+          # One Delay-ULTRA-style annotation for the whole 0.5-2.0 m/s range.
+          - speed: '0.49,0.5,0.73,0.91,1.2,1.37,1.81,2.0,2.01'
+            profile: range-500-2000
+            range: '500:2000'
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       BENCH_RANDOM_QUERIES: ${{ inputs.random_queries || '1000' }}
       BENCH_SPEEDS: ${{ matrix.speed }}
       BENCH_FILTRA_INTERVAL: ${{ matrix.interval || '' }}
+      BENCH_FILTRA_RANGE: ${{ matrix.range || '' }}
       FILTRA_THREADS: '4'
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/catenary
       PGPASSWORD: postgres

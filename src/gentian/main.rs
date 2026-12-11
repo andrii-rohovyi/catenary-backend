@@ -117,6 +117,17 @@ struct Args {
     #[arg(long, value_name="LOW:HIGH", env="GENTIAN_FILTRA_INTERVALS_MM_S", value_delimiter=',')]
     filtra_speed_interval_mm_s: Vec<String>,
 
+    /// Speed range LOW:HIGH in mm/s annotated per footpath (FILTRA with
+    /// speed ranges, Delay-ULTRA style); queries at any speed inside use
+    /// exactly the footpaths whose range contains it. Repeatable.
+    #[arg(long, value_name="LOW:HIGH", env="GENTIAN_FILTRA_RANGES_MM_S", value_delimiter=',')]
+    filtra_speed_range_mm_s: Vec<String>,
+
+    /// Witness speeds for --filtra-speed-range-mm-s (geometric grid; more is
+    /// stronger pruning and slower preprocessing).
+    #[arg(long, default_value_t = 8)]
+    filtra_witness_speeds: usize,
+
     /// Inclusive start of FILTRA's prepared UTC interval.
     #[arg(long)]
     filtra_from_unix: Option<i64>,
@@ -243,25 +254,40 @@ fn main() -> Result<()> {
     filtra_intervals.dedup();
     ensure!(filtra_intervals.iter().all(|&(lo,hi)|300<=lo && lo<=hi && hi<=10_000),
         "FILTRA speed intervals must be ordered within 300..=10000 mm/s");
+    let mut filtra_ranges=Vec::new();
+    for range in &args.filtra_speed_range_mm_s {
+        let (lo,hi)=range.split_once(':').context("FILTRA speed range must be LOW:HIGH (mm/s)")?;
+        filtra_ranges.push((lo.parse::<u32>()?,hi.parse::<u32>()?));
+    }
+    filtra_ranges.sort_unstable();
+    filtra_ranges.dedup();
+    ensure!(filtra_ranges.iter().all(|&(lo,hi)|300<=lo && lo<=hi && hi<=10_000),
+        "FILTRA speed ranges must be ordered within 300..=10000 mm/s");
+    ensure!((1..=64).contains(&args.filtra_witness_speeds),"--filtra-witness-speeds must be 1..=64");
     ensure!(args.filtra_from_unix.is_some() == args.filtra_to_unix.is_some(),
         "specify both FILTRA window endpoints or neither");
     let today = Utc::now().timestamp().div_euclid(86_400) * 86_400;
     let from = args.filtra_from_unix.unwrap_or(today - 86_400);
     let to = args.filtra_to_unix.unwrap_or(today + 3 * 86_400);
     let publish_filtra = |path: &Path| -> Result<()> {
-        ensure!(!filtra_intervals.is_empty(),"specify FILTRA speeds or intervals");
+        ensure!(!filtra_intervals.is_empty() || !filtra_ranges.is_empty(),"specify FILTRA speeds, intervals or ranges");
         for &(lo,hi) in &filtra_intervals {
             let output=catenary::routing_common::filtra_sidecar::build_for_interval(path,lo,hi,from,to)?;
             println!("Published FILTRA sidecar {}",output.display());
+        }
+        for &(lo,hi) in &filtra_ranges {
+            let output=catenary::routing_common::filtra_sidecar::build_ranges_for_interval(
+                path,lo,hi,args.filtra_witness_speeds,from,to)?;
+            println!("Published FILTRA range sidecar {}",output.display());
         }
         Ok(())
     };
     if let Some(path)=args.precompute_filtra.as_deref() {
         return publish_filtra(path);
     }
-    if !filtra_intervals.is_empty() || args.filtra_from_unix.is_some() || args.filtra_to_unix.is_some() {
+    if !filtra_intervals.is_empty() || !filtra_ranges.is_empty() || args.filtra_from_unix.is_some() || args.filtra_to_unix.is_some() {
         ensure!(args.build,"FILTRA options require --build or --precompute-filtra");
-        ensure!(!filtra_intervals.is_empty(),"FILTRA speeds or intervals are required");
+        ensure!(!filtra_intervals.is_empty() || !filtra_ranges.is_empty(),"FILTRA speeds, intervals or ranges are required");
     }
     if let Some(path) = args.precompute_routing_index.as_deref() {
         let output = catenary::routing_common::routing_index::build_for_timetable(path)?;
@@ -389,7 +415,7 @@ fn main() -> Result<()> {
             args.scratch_dir.as_deref(),
             args.schedule_memory_mib,
         )?;
-        if !filtra_intervals.is_empty() { publish_filtra(&output)?; }
+        if !filtra_intervals.is_empty() || !filtra_ranges.is_empty() { publish_filtra(&output)?; }
         return file_sizes::print_published(&selection.id, &output);
     }
     let output = match args.output.as_deref().filter(|p| !p.as_os_str().is_empty()) {

@@ -194,7 +194,7 @@ impl NigiriRaptor {
             route_mark_: Marks::new(tt.route_transport_ranges().len()),
             filtra_views: if realtime.is_none() && pruning::config().wants_filtra() {
                 topology.transport_index().precomputed_pruning.get()
-                    .map(|p| p.get(pruning::config().speed_mm_s)).unwrap_or_default()
+                    .map(|p| p.get_at(tt, pruning::config().speed_mm_s)).unwrap_or_default()
             } else { Vec::new() },
             filtra_view: None,
             reverse,

@@ -442,7 +442,10 @@ class BenchmarkWorker:
             assert views, "no loaded FILTRA views"
             interval = os.environ.get("BENCH_FILTRA_INTERVAL", "")
             expected = tuple(map(int, interval.split(":"))) if interval else None
-            if expected is not None:
+            speed_range = os.environ.get("BENCH_FILTRA_RANGE", "")
+            if speed_range:
+                assert all(tuple(v["filtra_speed_range"]) == tuple(map(int, speed_range.split(":"))) for v in views), views
+            elif expected is not None:
                 assert all(tuple(v["filtra_speed_interval"]) == expected for v in views), views
             else:
                 assert all(any(v["filtra_speed_interval"] == [round(speed*1000)]*2 for v in views)
@@ -517,7 +520,11 @@ def prepare_persisted_filtra(timetable):
            "--filtra-from-unix", os.environ["BENCH_FILTRA_FROM"],
            "--filtra-to-unix", os.environ["BENCH_FILTRA_TO"]]
     interval = os.environ.get("BENCH_FILTRA_INTERVAL", "")
-    if interval:
+    speed_range = os.environ.get("BENCH_FILTRA_RANGE", "")
+    if speed_range:
+        cmd.extend(["--filtra-speed-range-mm-s", speed_range,
+                    "--filtra-witness-speeds", os.environ.get("BENCH_FILTRA_WITNESS_SPEEDS", "8")])
+    elif interval:
         cmd.extend(["--filtra-speed-interval-mm-s", interval])
     else:
         for speed in SPEEDS:
@@ -645,6 +652,9 @@ def report(rows, builds, parity_errors):
     lines.append("")
     for region in startup["precomputed_preparation"]:
         for v in region["views"]:
+            if "filtra_speed_range" in v:
+                lines.append(f"- {region['region']}: speed ranges {v['filtra_speed_range']} mm/s, {v['filtra_edges_any_speed']:,}/{v['original_edges']:,} edges needed at some speed, {v['filtra_ms']/1000:.3f}s compiler, {v['filtra_sidecar_bytes']:,} sidecar bytes, {v['filtra_load_ms']/1000:.3f}s load, {v['filtra_index_ms']/1000:.3f}s index")
+                continue
             lines.append(f"- {region['region']}: {v['filtra_speed_interval']} mm/s, {v['filtra_edges']:,}/{v['original_edges']:,} edges, {v['filtra_ms']/1000:.3f}s compiler, {v['filtra_heap_bytes']:,} RAM bytes, {v['filtra_sidecar_bytes']:,} sidecar bytes, {v['filtra_load_ms']/1000:.3f}s load, {v['filtra_materialize_ms']/1000:.3f}s materialize")
     lines += [f"- Shared worker startup: {startup['startup_wall_ms']/1000:.3f}s", "",
               "### Paired query results", "",
@@ -682,7 +692,7 @@ def report(rows, builds, parity_errors):
     lines += ["", "### FILTRA usage and fallback checks", "",
               "| Speed m/s | Direction | Filtered point searches | Avoided edges | Speed fallbacks |",
               "|---:|---|---:|---:|---:|"]
-    interval = os.environ.get("BENCH_FILTRA_INTERVAL", "")
+    interval = os.environ.get("BENCH_FILTRA_RANGE", "") or os.environ.get("BENCH_FILTRA_INTERVAL", "")
     lo, hi = map(int, interval.split(":")) if interval else (0, 10000)
     for speed in SPEEDS:
         for direction in ("depart-after", "arrive-by"):

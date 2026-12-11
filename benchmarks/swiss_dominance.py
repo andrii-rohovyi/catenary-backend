@@ -381,6 +381,12 @@ def random_queries(day):
 class SkipQuery(Exception):
     """A random endpoint lies outside the compiled regions."""
 
+class KernelError(Exception):
+    """The RAPTOR kernel itself failed ("no pong ..."), independent of FILTRA."""
+
+class KernelSkip(Exception):
+    """The unpruned main variant hit a KernelError; the query is not comparable."""
+
 def haversine_km(a, b):
     lat1, lon1, lat2, lon2 = map(math.radians, (*a, *b))
     h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
@@ -547,6 +553,8 @@ def query(workers, mode, name, request, iteration):
     if "error" in record:
         if name.startswith("random-") and "is outside all" in record["error"]:
             raise SkipQuery(record["error"])
+        if "no pong" in record["error"]:
+            raise KernelError(record["error"])
         raise RuntimeError(f"{prefix}: {record['error']}")
     response, timing = record["response"], record["timings"]
     dump(prefix.with_suffix(".response.json"), response)
@@ -595,9 +603,13 @@ def run_query_rounds(workers, name, request, rounds, rows, parity_errors):
             for iteration in range(rounds + 1):
                 order = list(modes)
                 random.Random(f"{label}:{iteration}").shuffle(order)
-                results = {}
+                results, failed = {}, {}
                 for mode in order:
-                    signature, sample = query(workers, mode, label, case_path, iteration)
+                    try:
+                        signature, sample = query(workers, mode, label, case_path, iteration)
+                    except KernelError as error:
+                        failed[mode] = str(error)
+                        continue
                     results[mode] = (signature, sample)
                     if sample["budget_exhausted"]:
                         parity_errors.append({"route":label,"variant":mode,"round":iteration,"reason":"budget exhausted"})
@@ -605,6 +617,14 @@ def run_query_rounds(workers, name, request, rounds, rows, parity_errors):
                         rows.append(sample)
                         with (OUT / "samples.jsonl").open("a") as log:
                             log.write(json.dumps(sample, separators=(",", ":")) + "\n")
+                if "main" in failed:
+                    raise KernelSkip(failed["main"])
+                if failed:
+                    # Main answered but a pruned variant did not: a FILTRA failure.
+                    for mode, error in failed.items():
+                        parity_errors.append({"route": label, "variant": mode, "round": iteration,
+                                              "reason": error})
+                    break
                 baseline = results["main"][0]
                 if reference is None:
                     reference = baseline
@@ -1092,7 +1112,7 @@ def main():
         parity_errors = []
         regression_status = {}
         random_target = int(os.environ.get("BENCH_RANDOM_QUERIES", "0"))
-        random_done = random_skipped = 0
+        random_done = random_skipped = random_kernel = 0
         with benchmark_workers() as workers:
             early = {}
             if 1.2 in SPEEDS and random_target >= 1000:
@@ -1129,8 +1149,17 @@ def main():
                     rows[:] = [r for r in rows if not r["route"].startswith(name+"-speed-")]
                     parity_errors[:] = [e for e in parity_errors if not e["route"].startswith(name+"-speed-")]
                     continue
+                except KernelSkip as reason:
+                    if not name.startswith("random-"):
+                        raise
+                    random_kernel += 1
+                    print(f"Skipping {name}: unpruned main failed: {reason}", flush=True)
+                    # Keep any parity errors from other speeds: they stay failures.
+                    rows[:] = [r for r in rows if not r["route"].startswith(name+"-speed-")]
+                    continue
                 random_done += name.startswith("random-")
-        print(f"Random queries: {random_done} measured, {random_skipped} skipped (outside regions)", flush=True)
+        print(f"Random queries: {random_done} measured, {random_skipped} skipped (outside regions), "
+              f"{random_kernel} skipped (main kernel error)", flush=True)
         assert random_done == random_target, "insufficient random queries"
         if 1.2 in SPEEDS and random_target >= 1000:
             missing = {"random-018", "random-808"} - regression_status.keys()

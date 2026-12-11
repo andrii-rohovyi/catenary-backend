@@ -32,6 +32,10 @@ on:
         description: 'HypRAPTOR run with swiss-inputs artifact (empty: latest unexpired snapshot)'
         type: string
         default: ''
+      fresh_inputs:
+        description: 'Download one fresh GTFS/OSM snapshot in this run instead of reusing a HypRAPTOR artifact'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -47,6 +51,45 @@ jobs:
     outputs:
       run_id: ${{ steps.source.outputs.run_id }}
     steps:
+      - name: Checkout exact benchmark revision
+        if: ${{ inputs.fresh_inputs }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add fork "https://github.com/${{ github.repository }}.git"
+          git fetch --no-tags --depth 1 fork "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+      - uses: actions/checkout@v4
+        if: ${{ inputs.fresh_inputs }}
+        with:
+          repository: catenarytransit/catenary-atlas
+          path: catenary-atlas
+      - uses: actions/setup-python@v5
+        if: ${{ inputs.fresh_inputs }}
+        with:
+          python-version: '3.12'
+      - name: Prepare one shared GTFS/OSM snapshot
+        if: ${{ inputs.fresh_inputs }}
+        env:
+          BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
+          BENCH_ROUNDS: ${{ inputs.rounds || '2' }}
+          BENCH_SERVICE_DATE: ${{ inputs.service_date || '' }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install 'osmium==4.3.2'
+          python3 benchmarks/swiss_dominance.py --prepare-inputs
+          tar -cf "$RUNNER_TEMP/swiss-inputs.tar" benchmark-results/inputs.json \
+            temp/swiss-raptor/switzerland.zip temp/swiss-raptor/switzerland.osm.pbf \
+            temp/swiss-raptor/switzerland.checked.osm.pbf temp/swiss-raptor/switzerland.boundary \
+            temp/swiss-raptor/switzerland.geojson
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.fresh_inputs }}
+        with:
+          name: swiss-inputs
+          path: ${{ runner.temp }}/swiss-inputs.tar
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: error
       - id: source
         name: Select one exact shared HypRAPTOR snapshot for all speeds
         env:
@@ -54,6 +97,11 @@ jobs:
           REQUESTED_RUN: ${{ inputs.hypraptor_run_id || '' }}
         run: |
           set -euo pipefail
+          if [ "${{ inputs.fresh_inputs }}" = "true" ]; then
+            echo "run_id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+            echo "Fresh snapshot in this run: $GITHUB_RUN_ID"
+            exit 0
+          fi
           if [ -n "$REQUESTED_RUN" ]; then
             [[ "$REQUESTED_RUN" =~ ^[0-9]+$ ]]
             run_id="$REQUESTED_RUN"
@@ -186,6 +234,7 @@ jobs:
 
           cargo test --release --lib routing_common::filtra::tests
           cargo test --release --lib routing_common::filtra_sidecar
+          cargo test --release --lib routing_common::filtra_ranges
           cargo test --release --lib routing_common::routing_index
       - name: Download one GTFS snapshot, build Swiss OSR, ingest, compile, run FILTRA and benchmark
         run: python3 benchmarks/swiss_dominance.py --use-prepared-inputs

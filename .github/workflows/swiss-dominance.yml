@@ -2,7 +2,7 @@ name: Switzerland FILTRA variable-speed transfers
 
 on:
   push:
-    branches: [experiment/footpath-dominance-certificates]
+    branches: [experiment/footpath-dominance-certificates, exp/filtra-speed-ranges]
   workflow_dispatch:
     inputs:
       rounds:
@@ -52,7 +52,7 @@ jobs:
       run_id: ${{ steps.source.outputs.run_id }}
     steps:
       - name: Checkout exact benchmark revision
-        if: ${{ inputs.fresh_inputs }}
+        if: ${{ inputs.fresh_inputs || github.event_name == 'push' }}
         run: |
           set -euo pipefail
           git init .
@@ -60,16 +60,16 @@ jobs:
           git fetch --no-tags --depth 1 fork "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
       - uses: actions/checkout@v4
-        if: ${{ inputs.fresh_inputs }}
+        if: ${{ inputs.fresh_inputs || github.event_name == 'push' }}
         with:
           repository: catenarytransit/catenary-atlas
           path: catenary-atlas
       - uses: actions/setup-python@v5
-        if: ${{ inputs.fresh_inputs }}
+        if: ${{ inputs.fresh_inputs || github.event_name == 'push' }}
         with:
           python-version: '3.12'
       - name: Prepare one shared GTFS/OSM snapshot
-        if: ${{ inputs.fresh_inputs }}
+        if: ${{ inputs.fresh_inputs || github.event_name == 'push' }}
         env:
           BENCH_GEOMETRY: ${{ inputs.geometry || 'production' }}
           BENCH_ROUNDS: ${{ inputs.rounds || '2' }}
@@ -83,7 +83,7 @@ jobs:
             temp/swiss-raptor/switzerland.checked.osm.pbf temp/swiss-raptor/switzerland.boundary \
             temp/swiss-raptor/switzerland.geojson
       - uses: actions/upload-artifact@v4
-        if: ${{ inputs.fresh_inputs }}
+        if: ${{ inputs.fresh_inputs || github.event_name == 'push' }}
         with:
           name: swiss-inputs
           path: ${{ runner.temp }}/swiss-inputs.tar
@@ -97,7 +97,7 @@ jobs:
           REQUESTED_RUN: ${{ inputs.hypraptor_run_id || '' }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.fresh_inputs }}" = "true" ]; then
+          if [ "${{ inputs.fresh_inputs || github.event_name == 'push' }}" = "true" ]; then
             echo "run_id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
             echo "Fresh snapshot in this run: $GITHUB_RUN_ID"
             exit 0
